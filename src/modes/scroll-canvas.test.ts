@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { moveScrollCursor, scrollCanvasLayout } from "./scroll-canvas.ts";
+import {
+  createScrollCanvasRenderer,
+  moveScrollCursor,
+  scrollCanvasLayout,
+} from "./scroll-canvas.ts";
 
 describe("scroll canvas", () => {
   it("matches the measured phone layout", () => {
@@ -38,5 +42,48 @@ describe("scroll canvas", () => {
       offset: 25,
       yearsMoved: 10_000,
     });
+  });
+
+  it("keeps fractional motion across year zero", () => {
+    const cursor = moveScrollCursor(0n, 0, -0.125, 610);
+    expect(cursor).toEqual({ year: -1n, offset: 609.875, yearsMoved: -1 });
+    expect(moveScrollCursor(cursor.year, cursor.offset, 0.25, 610)).toEqual({
+      year: 0n,
+      offset: 0.125,
+      yearsMoved: 1,
+    });
+  });
+
+  it("renders each day grid only once across a Gregorian cycle", () => {
+    const drawDay = vi.fn();
+    class Grid {
+      getContext() {
+        return { setTransform() {}, fillRect() {}, fillText: drawDay };
+      }
+    }
+    vi.stubGlobal("OffscreenCanvas", Grid);
+    try {
+      const canvas = {
+        style: {},
+        dataset: {},
+        getContext: () => ({
+          setTransform() {},
+          fillRect() {},
+          fillText() {},
+          drawImage() {},
+        }),
+      } as unknown as HTMLCanvasElement;
+      const renderer = createScrollCanvasRenderer(
+        390,
+        844,
+        3,
+        "black",
+        "white",
+      );
+      for (let year = 0n; year < 400n; year++) renderer.draw(canvas, year);
+      expect(drawDay).toHaveBeenCalledTimes(7 * (28 + 29 + 30 + 31));
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

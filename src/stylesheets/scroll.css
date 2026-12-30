@@ -17,8 +17,15 @@
   background: var(--background);
 }
 
+.scroll-years {
+  position: absolute;
+  width: 100%;
+  will-change: transform;
+}
+
 .scroll-year-tile {
   position: absolute;
+  top: 0;
   display: block;
   contain: strict;
   pointer-events: none;

@@ -1,6 +1,6 @@
 import "../stylesheets/scroll.css";
 
-import { calendarForYear, formatYear } from "../core/calendar.ts";
+import { calendarForYear, formatYear, modulo } from "../core/calendar.ts";
 import type { ScrollConfig } from "../core/config.ts";
 import { startSharedEffects } from "../core/effects.ts";
 import {
@@ -12,10 +12,12 @@ import { randomFor } from "../core/random.ts";
 import {
   createScrollCanvasRenderer,
   moveScrollCursor,
+  scrollRenderScale,
   type ScrollCanvasRenderer,
 } from "./scroll-canvas.ts";
 
 const NATIVE_SCROLL_RANGE = 1_000_000;
+const SCROLL_CENTER = NATIVE_SCROLL_RANGE / 2;
 const NATIVE_SCROLL_IDLE_MILLISECONDS = 120;
 const YEAR_SYNC_INTERVAL_MILLISECONDS = 500;
 const INITIAL_AUTOPLAY_DELAY_MILLISECONDS = 750;
@@ -84,6 +86,7 @@ export const startScrollMode = (
   const stage = document.createElement("div");
   const viewport = document.createElement("div");
   const track = document.createElement("div");
+  const strip = document.createElement("div");
   const semantic = createSemanticCalendar();
   const tiles: YearTile[] = Array.from({ length: YEAR_TILE_COUNT }, () => {
     const canvas = document.createElement("canvas");
@@ -97,7 +100,10 @@ export const startScrollMode = (
   viewport.setAttribute("aria-label", "Endless calendar");
   track.className = "scroll-track";
   track.style.height = `${NATIVE_SCROLL_RANGE}px`;
-  track.append(...tiles.map(({ canvas }) => canvas));
+  strip.className = "scroll-years";
+  strip.style.top = `${SCROLL_CENTER}px`;
+  strip.append(...tiles.map(({ canvas }) => canvas));
+  track.append(strip);
   viewport.append(track);
   stage.append(viewport, semantic.root);
 
@@ -112,7 +118,8 @@ export const startScrollMode = (
   app.replaceChildren(stage, playback);
 
   let year = config.year;
-  let yearTop = 0;
+  let offset = 0;
+  let nativeTop = SCROLL_CENTER;
   let renderer: ScrollCanvasRenderer | undefined;
   let frame: number | undefined;
   let wakeTimer: number | undefined;
@@ -159,63 +166,45 @@ export const startScrollMode = (
     );
   };
 
-  const positionTile = (tile: YearTile): void => {
-    if (renderer === undefined || tile.year === undefined) return;
-    const relativeYear = Number(tile.year - year);
-    tile.canvas.style.top = `${yearTop + relativeYear * renderer.layout.yearHeight}px`;
-    tile.canvas.style.left = `${renderer.layout.containerLeft}px`;
+  const positionStrip = (): void => {
+    // Native scrolling already moves the strip. Only translate the difference.
+    const y = nativeTop - SCROLL_CENTER - offset;
+    strip.style.transform = `translate3d(0, ${y}px, 0)`;
   };
 
   const reconcileTiles = (redrawAll = false): void => {
-    const currentRenderer = renderer;
-    if (currentRenderer === undefined) return;
-    const desiredYears = Array.from(
-      { length: YEAR_TILE_COUNT },
-      (_, index) => year + BigInt(index - YEAR_TILE_ANCHOR),
-    );
-    const desiredKeys = new Set(desiredYears.map(String));
-    const byYear = new Map(
-      tiles.flatMap((tile) =>
-        tile.year === undefined ? [] : [[tile.year.toString(), tile] as const],
-      ),
-    );
-    const unused = tiles.filter(
-      (tile) =>
-        tile.year === undefined || !desiredKeys.has(tile.year.toString()),
-    );
-    const ordered = desiredYears.map((desiredYear) => {
-      const existing = byYear.get(desiredYear.toString());
-      const tile = existing ?? unused.shift();
+    if (renderer === undefined) return;
+    const { containerLeft, yearHeight } = renderer.layout;
+    for (let i = 0; i < tiles.length; i += 1) {
+      const relativeYear = i - YEAR_TILE_ANCHOR;
+      const desiredYear = year + BigInt(relativeYear);
+      // Consecutive years occupy distinct slots, including across year zero.
+      const tile = tiles[Number(modulo(desiredYear, BigInt(tiles.length)))];
       if (tile === undefined) throw new Error("Missing scroll year tile");
       if (redrawAll || tile.year !== desiredYear) {
         tile.year = desiredYear;
-        currentRenderer.draw(tile.canvas, desiredYear);
+        renderer.draw(tile.canvas, desiredYear);
+        tile.canvas.style.left = `${containerLeft}px`;
       }
-      positionTile(tile);
-      return tile;
-    });
-    tiles.splice(0, tiles.length, ...ordered);
+      tile.canvas.style.transform = `translateY(${relativeYear * yearHeight}px)`;
+    }
   };
 
-  const updateFromScroll = (): void => {
-    if (renderer === undefined) return;
+  const advance = (pixels: number, native = false): void => {
+    if (renderer === undefined || pixels === 0) return;
     const cursor = moveScrollCursor(
       year,
-      0,
-      viewport.scrollTop - yearTop,
+      offset,
+      pixels,
       renderer.layout.yearHeight,
     );
-    if (cursor.yearsMoved === 0) return;
-    year = cursor.year;
-    yearTop += cursor.yearsMoved * renderer.layout.yearHeight;
-    reconcileTiles();
-    scheduleYearSync();
-  };
-
-  const moveBy = (pixels: number): void => {
-    if (renderer === undefined || pixels === 0) return;
-    viewport.scrollTop += pixels;
-    updateFromScroll();
+    offset = cursor.offset;
+    if (cursor.yearsMoved !== 0) {
+      year = cursor.year;
+      reconcileTiles();
+      scheduleYearSync();
+    }
+    if (!native || cursor.yearsMoved !== 0) positionStrip();
   };
 
   const updateButton = (): void => {
@@ -274,14 +263,14 @@ export const startScrollMode = (
 
     if (swipe !== undefined && timestamp >= swipe.nextAt) {
       if (swipe.nextAt >= swipe.startedAt + swipe.duration)
-        moveBy(swipe.distance - swipePosition);
+        advance(swipe.distance - swipePosition);
       swipe = undefined;
       swipePosition = 0;
     }
     swipe ??= createInertialSwipe(timestamp, config.speed, motionRandom);
 
     const nextPosition = inertialSwipePosition(swipe, timestamp);
-    moveBy(nextPosition - swipePosition);
+    advance(nextPosition - swipePosition);
     swipePosition = nextPosition;
 
     const swipeEndsAt = swipe.startedAt + swipe.duration;
@@ -300,13 +289,10 @@ export const startScrollMode = (
   };
 
   const centerNativeScroll = (): void => {
-    if (renderer === undefined) return;
-    const center = (viewport.scrollHeight - viewport.clientHeight) / 2;
-    const shift = center - viewport.scrollTop;
-    if (Math.abs(shift) < 1) return;
-    yearTop += shift;
-    tiles.forEach(positionTile);
-    viewport.scrollTop = center;
+    if (nativeTop === SCROLL_CENTER) return;
+    nativeTop = SCROLL_CENTER;
+    viewport.scrollTop = SCROLL_CENTER;
+    positionStrip();
   };
 
   const scheduleNativeScrollReset = (): void => {
@@ -319,7 +305,10 @@ export const startScrollMode = (
   };
 
   const onScroll = (): void => {
-    updateFromScroll();
+    const previous = nativeTop;
+    nativeTop = viewport.scrollTop;
+    if (previous === nativeTop) return;
+    advance(nativeTop - previous, true);
     scheduleNativeScrollReset();
   };
 
@@ -339,19 +328,21 @@ export const startScrollMode = (
     if (!SCROLL_KEYS.has(event.key) || isInteractive(event.target)) return;
     event.preventDefault();
     pauseFromInput();
-    moveBy(keyDistance(event.key));
-    scheduleNativeScrollReset();
+    advance(keyDistance(event.key));
   };
 
   const measure = (): void => {
     const width = stage.clientWidth;
     const height = stage.clientHeight;
     if (!(width > 0) || !(height > 0)) return;
-    const previousHeight = renderer?.layout.yearHeight;
-    const progress =
-      previousHeight === undefined
-        ? 0
-        : (viewport.scrollTop - yearTop) / previousHeight;
+    const previous = renderer?.layout;
+    // The mobile address bar changes viewport height without resizing a year.
+    if (
+      previous?.viewportWidth === width &&
+      renderer?.renderScale === scrollRenderScale(window.devicePixelRatio)
+    )
+      return;
+    const progress = previous === undefined ? 0 : offset / previous.yearHeight;
     const styles = getComputedStyle(document.documentElement);
     renderer = createScrollCanvasRenderer(
       width,
@@ -360,13 +351,9 @@ export const startScrollMode = (
       styles.backgroundColor,
       styles.color,
     );
-    if (previousHeight === undefined) {
-      const center = (viewport.scrollHeight - viewport.clientHeight) / 2;
-      viewport.scrollTop = center;
-      yearTop = center;
-    } else {
-      yearTop = viewport.scrollTop - progress * renderer.layout.yearHeight;
-    }
+    if (previous === undefined) viewport.scrollTop = SCROLL_CENTER;
+    offset = progress * renderer.layout.yearHeight;
+    positionStrip();
     reconcileTiles(true);
   };
 

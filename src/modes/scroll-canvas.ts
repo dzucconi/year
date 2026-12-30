@@ -5,12 +5,14 @@ import {
 } from "../core/calendar.ts";
 
 const MAX_RENDER_SCALE = 2;
-const MAX_MONTH_TILE_COUNT = 32;
 const FONT_FAMILY =
   '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif';
 
 const clamp = (minimum: number, value: number, maximum: number): number =>
   Math.min(maximum, Math.max(minimum, value));
+
+export const scrollRenderScale = (deviceScale: number): number =>
+  clamp(1, deviceScale, MAX_RENDER_SCALE);
 
 export type ScrollCanvasLayout = Readonly<{
   viewportWidth: number;
@@ -99,7 +101,7 @@ export const moveScrollCursor = (
   const nextOffset = offset + distance;
   const yearsMoved = Math.floor(nextOffset / yearHeight);
   return {
-    year: year + BigInt(yearsMoved),
+    year: yearsMoved === 0 ? year : year + BigInt(yearsMoved),
     offset: nextOffset - yearsMoved * yearHeight,
     yearsMoved,
   };
@@ -137,7 +139,7 @@ const setFont = (
   context.letterSpacing = `${letterSpacing}px`;
 };
 
-const renderMonth = (
+const renderDayGrid = (
   month: MonthCalendar,
   layout: ScrollCanvasLayout,
   scale: number,
@@ -153,11 +155,6 @@ const renderMonth = (
   context.fillStyle = background;
   context.fillRect(0, 0, layout.monthWidth, layout.monthHeight);
   context.fillStyle = foreground;
-  setFont(context, 600, layout.monthNameSize, layout.monthNameSize * -0.015);
-  context.textAlign = "left";
-  context.textBaseline = "top";
-  context.fillText(month.name, 0, 0);
-
   const gridTop = layout.monthNameSize + layout.monthNameMarginBottom;
   setFont(context, 500, layout.daySize);
   context.textAlign = "center";
@@ -183,7 +180,7 @@ const renderYear = (
   scale: number,
   background: string,
   foreground: string,
-  monthTile: (month: MonthCalendar, index: number) => CanvasSurface,
+  dayGrid: (month: MonthCalendar) => CanvasSurface,
 ): void => {
   const width = Math.ceil(layout.containerWidth * scale);
   const height = Math.ceil(layout.yearHeight * scale);
@@ -213,16 +210,22 @@ const renderYear = (
   );
   context.globalAlpha = 1;
 
+  setFont(context, 600, layout.monthNameSize, layout.monthNameSize * -0.015);
   calendarForYear(year).months.forEach((month, index) => {
     const column = index % 3;
     const row = Math.floor(index / 3);
+    const x =
+      layout.paddingX + column * (layout.monthWidth + layout.monthColumnGap);
+    const y =
+      layout.monthsTop + row * (layout.monthHeight + layout.monthRowGap);
     context.drawImage(
-      monthTile(month, index),
-      layout.paddingX + column * (layout.monthWidth + layout.monthColumnGap),
-      layout.monthsTop + row * (layout.monthHeight + layout.monthRowGap),
+      dayGrid(month),
+      x,
+      y,
       layout.monthWidth,
       layout.monthHeight,
     );
+    context.fillText(month.name, x, y);
   });
 };
 
@@ -240,30 +243,22 @@ export const createScrollCanvasRenderer = (
   foreground: string,
 ): ScrollCanvasRenderer => {
   const layout = scrollCanvasLayout(viewportWidth, viewportHeight);
-  const renderScale = Math.min(MAX_RENDER_SCALE, Math.max(1, deviceScale));
-  const monthTiles = new Map<string, CanvasSurface>();
-
-  const monthTileFor = (month: MonthCalendar, index: number): CanvasSurface => {
-    const key = `${index}:${month.length}:${month.firstWeekday}`;
-    const cached = monthTiles.get(key);
-    if (cached !== undefined) {
-      monthTiles.delete(key);
-      monthTiles.set(key, cached);
-      return cached;
-    }
-    const tile = renderMonth(
+  const renderScale = scrollRenderScale(deviceScale);
+  // Month names vary, but every year uses the same 4 lengths × 7 weekdays.
+  const dayGrids = new Map<number, CanvasSurface>();
+  const dayGridFor = (month: MonthCalendar): CanvasSurface => {
+    const key = month.length * 7 + month.firstWeekday;
+    const cached = dayGrids.get(key);
+    if (cached !== undefined) return cached;
+    const grid = renderDayGrid(
       month,
       layout,
       renderScale,
       background,
       foreground,
     );
-    monthTiles.set(key, tile);
-    if (monthTiles.size > MAX_MONTH_TILE_COUNT) {
-      const oldest = monthTiles.keys().next().value;
-      if (oldest !== undefined) monthTiles.delete(oldest);
-    }
-    return tile;
+    dayGrids.set(key, grid);
+    return grid;
   };
 
   const draw = (canvas: HTMLCanvasElement, year: bigint): void => {
@@ -274,11 +269,11 @@ export const createScrollCanvasRenderer = (
       renderScale,
       background,
       foreground,
-      monthTileFor,
+      dayGridFor,
     );
     canvas.dataset.year = year.toString();
     canvas.dataset.renderScale = String(renderScale);
-    canvas.dataset.monthTileCount = String(monthTiles.size);
+    canvas.dataset.monthTileCount = String(dayGrids.size);
   };
 
   return { layout, renderScale, draw };
